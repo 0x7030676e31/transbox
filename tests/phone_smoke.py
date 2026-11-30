@@ -132,15 +132,31 @@ def main():
         serial, local, _ = owned_forward
         assert serial == device
         subprocess.run([args.adb, "-s", device, "forward", "--remove", local], check=True)
-        assert process.wait(timeout=20) != 0
+
+        def replacement():
+            deadline = time.monotonic() + 40
+            while time.monotonic() < deadline:
+                added = forward_list(args.adb, device) - before - {owned_forward}
+                if len(added) == 1:
+                    return added.pop()
+                time.sleep(0.5)
+            raise AssertionError("Tunnel was not rebuilt")
+
+        owned_forward = replacement()
+        time.sleep(1)
+        assert process.poll() is None, "Tunnel loss stopped the launcher"
+        assert b"Example Domain" in https(port, "example.com")
+        print("PASS: tunnel loss reconnects on the same local proxy port", flush=True)
+        process.send_signal(signal.SIGINT)
+        assert process.wait(timeout=30) == 0
         try:
             socket.create_connection(("127.0.0.1", port), timeout=1).close()
         except OSError:
             pass
         else:
-            raise AssertionError("Proxy still accepting connections after tunnel loss")
+            raise AssertionError("Proxy still accepting connections after exit")
         assert forward_list(args.adb, device) == before
-        print("PASS: tunnel loss stops launcher/proxy and cleans its forwarding rule", flush=True)
+        print("PASS: exit closes the proxy and removes its forwarding rule", flush=True)
     finally:
         if process.poll() is None:
             process.send_signal(signal.SIGINT)

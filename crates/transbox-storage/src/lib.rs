@@ -16,7 +16,8 @@ use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 const MAGIC: &[u8; 8] = b"TBXVLT01";
 const HEADER: usize = 96;
-const MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// Largest profile (excluding caches) that can be saved.
+pub const MAX_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_FILES: usize = 100_000;
 const AUTH_ERROR: &str = "Incorrect password or damaged storage.";
 
@@ -36,6 +37,15 @@ pub struct Unlocked {
 pub enum Recovery {
     Saved,
     Unsaved,
+}
+
+/// Reported while saving, so a slow save is visibly making progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveStage {
+    Packing { done: u64, total: u64 },
+    Encrypting,
+    Writing,
+    Cleaning,
 }
 
 pub enum OpenStore {
@@ -259,10 +269,20 @@ impl Store {
     }
 
     pub fn save(&self, unlocked: &Unlocked) -> Result<()> {
+        self.save_with_progress(unlocked, |_| {})
+    }
+
+    pub fn save_with_progress(
+        &self,
+        unlocked: &Unlocked,
+        mut progress: impl FnMut(SaveStage),
+    ) -> Result<()> {
         let work = self.workspace();
         ensure_idle(&work)?;
-        let snapshot = archive(&work)?;
+        let snapshot = archive(&work, &mut progress)?;
+        progress(SaveStage::Encrypting);
         let bytes = unlocked.seal(&snapshot)?;
+        progress(SaveStage::Writing);
         // Only a previously authenticated snapshot may become the backup.
         atomic_write(&self.root.join("profile.backup"), &unlocked.previous)?;
         atomic_write(&self.root.join("profile.vault"), &bytes)?;
@@ -272,9 +292,68 @@ impl Store {
             &self.root.join("cleanup.pending"),
             &bytes[HEADER..HEADER + 24],
         )?;
+        progress(SaveStage::Cleaning);
         fs::remove_dir_all(work)
             .context("Saved encrypted profile, but could not remove the working files")?;
         remove_if_present(&self.root.join("cleanup.pending"))?;
+        Ok(())
+    }
+
+    /// Remove a working copy that no browser has modified. The saved vault and
+    /// backup stay exactly as they were.
+    pub fn discard(&self) -> Result<()> {
+        let work = self.workspace();
+        if !work.exists() {
+            return Ok(());
+        }
+        ensure!(
+            !is_link(&fs::symlink_metadata(&work)?),
+            "Working profile must not be a link"
+        );
+        ensure_idle(&work)?;
+        // Same marker as after a save: a partial deletion is never recoverable data.
+        atomic_write(&self.root.join("cleanup.pending"), b"discard")?;
+        fs::remove_dir_all(work).context("Removing unused working files")?;
+        remove_if_present(&self.root.join("cleanup.pending"))
+    }
+
+    /// Bytes in the working profile that count towards [`MAX_BYTES`].
+    pub fn working_size(&self) -> Result<u64> {
+        let work = self.workspace();
+        if !work.exists() {
+            return Ok(0);
+        }
+        Ok(collect(&work)?.iter().map(|(_, length)| length).sum())
+    }
+
+    /// Delete site databases and offline files from an oversized working profile.
+    /// History, bookmarks, cookies, saved logins and settings remain.
+    pub fn clear_site_data(&self) -> Result<()> {
+        let work = self.workspace();
+        ensure!(
+            !is_link(&fs::symlink_metadata(&work)?),
+            "Working profile must not be a link"
+        );
+        ensure_idle(&work)?;
+        let profile = work.join("Default");
+        for name in [
+            "IndexedDB",
+            "File System",
+            "Service Worker",
+            "WebStorage",
+            "blob_storage",
+            "databases",
+        ] {
+            let path = profile.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_dir() && !is_link(&metadata) => {
+                    fs::remove_dir_all(path)?
+                }
+                Ok(_) => fs::remove_file(path)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
         Ok(())
     }
 
@@ -384,23 +463,17 @@ fn excluded(name: &str) -> bool {
             | "DawnGraphiteCache"
             | "Crashpad"
             | "BrowserMetrics"
+            // Offline copies and workers; sites register them again when visited.
+            | "Service Worker"
             | "component_crx_cache"
             | "extensions_crx_cache"
             | ".transbox-process"
     )
 }
 
-fn archive(root: &Path) -> Result<Zeroizing<Vec<u8>>> {
-    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-    let mut bytes = 0;
-    let mut files = 0;
-    fn walk(
-        root: &Path,
-        path: &Path,
-        writer: &mut ZipWriter<Cursor<Vec<u8>>>,
-        bytes: &mut u64,
-        files: &mut usize,
-    ) -> Result<()> {
+/// Files that belong in a snapshot, in stable order, with their sizes.
+fn collect(root: &Path) -> Result<Vec<(PathBuf, u64)>> {
+    fn walk(path: &Path, found: &mut Vec<(PathBuf, u64)>) -> Result<()> {
         let mut entries: Vec<_> = fs::read_dir(path)?.collect::<std::io::Result<_>>()?;
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
@@ -412,34 +485,47 @@ fn archive(root: &Path) -> Result<Zeroizing<Vec<u8>>> {
                 continue;
             }
             if metadata.is_dir() {
-                walk(root, &entry.path(), writer, bytes, files)?;
+                walk(&entry.path(), found)?;
             } else if metadata.is_file() {
-                *bytes = bytes
-                    .checked_add(metadata.len())
-                    .context("Profile size overflow")?;
-                *files += 1;
-                ensure!(
-                    *bytes <= MAX_BYTES && *files <= MAX_FILES,
-                    "Profile exceeds the 512 MiB / 100,000 file limit"
-                );
-                let path = entry.path();
-                let name = path
-                    .strip_prefix(root)?
-                    .to_str()
-                    .context("Profile path is not UTF-8")?
-                    .replace('\\', "/");
-                writer.start_file(
-                    name,
-                    SimpleFileOptions::default()
-                        .compression_method(zip::CompressionMethod::Deflated)
-                        .unix_permissions(0o600),
-                )?;
-                std::io::copy(&mut File::open(path)?.take(metadata.len()), writer)?;
+                found.push((entry.path(), metadata.len()));
+                ensure!(found.len() <= MAX_FILES, "Profile exceeds 100,000 files");
             }
         }
         Ok(())
     }
-    walk(root, root, &mut writer, &mut bytes, &mut files)?;
+    let mut found = Vec::new();
+    walk(root, &mut found)?;
+    Ok(found)
+}
+
+fn archive(root: &Path, progress: &mut impl FnMut(SaveStage)) -> Result<Zeroizing<Vec<u8>>> {
+    let files = collect(root)?;
+    let total: u64 = files.iter().map(|(_, length)| length).sum();
+    ensure!(
+        total <= MAX_BYTES,
+        "Profile is {} MiB; the limit is {} MiB. Unlock again to clear site data and save.",
+        total.div_ceil(1024 * 1024),
+        MAX_BYTES / 1024 / 1024
+    );
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let mut done = 0;
+    progress(SaveStage::Packing { done, total });
+    for (path, length) in files {
+        let name = path
+            .strip_prefix(root)?
+            .to_str()
+            .context("Profile path is not UTF-8")?
+            .replace('\\', "/");
+        writer.start_file(
+            name,
+            SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .unix_permissions(0o600),
+        )?;
+        std::io::copy(&mut File::open(path)?.take(length), &mut writer)?;
+        done += length;
+        progress(SaveStage::Packing { done, total });
+    }
     Ok(Zeroizing::new(writer.finish()?.into_inner()))
 }
 
@@ -662,7 +748,7 @@ mod tests {
         fs::write(output.join("History"), "history").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(dir.path().join("outside"), output.join("link")).unwrap();
-        let bytes = archive(&output).unwrap();
+        let bytes = archive(&output, &mut |_| {}).unwrap();
         let zip = ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
         assert_eq!(
             zip.file_names()
@@ -670,6 +756,45 @@ mod tests {
                 .unwrap(),
             vec!["History"]
         );
+    }
+
+    #[test]
+    fn discarding_an_unused_session_keeps_vault_and_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let unlocked = store.create(PASSWORD).unwrap();
+        let work = store.prepare(&unlocked, Recovery::Saved).unwrap();
+        fs::write(work.join("History"), "first").unwrap();
+        store.save(&unlocked).unwrap();
+        let unlocked = store.unlock(PASSWORD, false).unwrap();
+        let vault = fs::read(dir.path().join("profile.vault")).unwrap();
+        let backup = fs::read(dir.path().join("profile.backup")).unwrap();
+        store.prepare(&unlocked, Recovery::Saved).unwrap();
+        store.discard().unwrap();
+        assert!(!store.has_working_files() && !store.pending_cleanup());
+        assert_eq!(fs::read(dir.path().join("profile.vault")).unwrap(), vault);
+        assert_eq!(fs::read(dir.path().join("profile.backup")).unwrap(), backup);
+    }
+
+    #[test]
+    fn oversized_profile_can_be_trimmed_and_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let unlocked = store.create(PASSWORD).unwrap();
+        let work = store.prepare(&unlocked, Recovery::Saved).unwrap();
+        private_directory(&work.join("Default/IndexedDB")).unwrap();
+        fs::write(work.join("Default/History"), "history").unwrap();
+        let large = File::create(work.join("Default/IndexedDB/large")).unwrap();
+        large.set_len(MAX_BYTES + 1).unwrap();
+        assert!(store.working_size().unwrap() > MAX_BYTES);
+        assert!(store.save(&unlocked).is_err());
+        store.clear_site_data().unwrap();
+        let mut stages = Vec::new();
+        store
+            .save_with_progress(&unlocked, |stage| stages.push(stage))
+            .unwrap();
+        assert_eq!(stages.last(), Some(&SaveStage::Cleaning));
+        assert!(stages.contains(&SaveStage::Packing { done: 7, total: 7 }));
     }
 
     #[test]

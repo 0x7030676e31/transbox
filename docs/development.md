@@ -49,9 +49,10 @@ xvfb-run -a -s '-screen 0 1000x800x24 -nolisten tcp' \
 ```
 
 The first checks phone-side DNS, TCP HTTP/HTTPS, concurrent requests, upload,
-private-destination rejection, UDP rejection and tunnel-loss cleanup.
+private-destination rejection, UDP rejection, reconnection and exit cleanup.
 The GUI test additionally checks password setup/unlock/reset, persisted history,
-multiple browser windows, duplicate launch handling, WSS echo, WebRTC UDP
+multiple browser windows, duplicate launch handling, reconnection, traffic totals,
+launching without a phone, WSS echo, WebRTC UDP
 restrictions, and browser transport logs. It needs Xvfb, xdotool, ImageMagick,
 installed Chromium and access to the public test endpoints. All browser data and
 test passwords are synthetic, in a temporary store; ordinary browser data is untouched.

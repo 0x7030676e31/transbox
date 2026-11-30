@@ -2,13 +2,22 @@
 
 ## Phone connection
 
-Use `--list-devices`. Check the USB data cable, enable USB debugging, unlock the
+The unlock screen lists USB phones and why one is not ready; `--list-devices` shows
+ADB's full list. Check the USB data cable, enable USB debugging, unlock the
 phone, and accept its authorization prompt. Windows may need an OEM ADB driver.
 Use `--device SERIAL` when more than one device is connected.
 
-Only USB devices and the local ADB server on port 5037 are supported. If USB or
-phone networking disappears, Transbox closes the browser and saves the profile.
-Reconnect and launch again; automatic reconnect is not implemented.
+Some software installs and runs an old ADB server (ASUS GlideX is one). Transbox
+restarts such a server with its own ADB, which can interrupt that program's phone
+features. If the old server keeps returning, close the program that starts it.
+
+Only USB devices and the local ADB server on port 5037 are supported. If the USB
+tunnel disappears, the browser stays open without network access and Transbox
+reconnects to the same phone. **Quit & save** ends the session instead. Loss of
+the phone's own Internet connection affects pages but not the tunnel.
+
+`transbox.log` in the storage directory records connection events, without
+destination addresses. **Open log** in the status view opens it.
 
 ## Unlock or recovery
 
@@ -26,6 +35,20 @@ The browser's SOCKS path carries TCP, not UDP. HTTP/3 is disabled and direct
 WebRTC UDP is blocked. Sites requiring those transports may fail; they are not
 allowed to fall back to the computer's connection. This is browser configuration,
 not OS-enforced isolation. Phone Wi-Fi may be selected instead of cellular.
+
+## Windows Firewall prompt for ADB
+
+Transbox reaches ADB over the local loopback address and the phone over USB. It
+does not need inbound network access, so the prompt for `adb.exe` can be declined.
+
+Chromium warns before opening a site without HTTPS; choose to continue if you
+trust it.
+
+## Blank pages on Windows
+
+Chromium's sandboxed processes need permission to read the unpacked browser.
+Transbox grants it after unpacking. If `transbox.log` reports that this failed,
+use a cache directory you own on an NTFS drive (`TRANSBOX_CACHE_DIR`).
 
 ## Disk space
 

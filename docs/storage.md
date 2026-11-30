@@ -6,8 +6,13 @@ The default location is `%LOCALAPPDATA%\Transbox\storage` on Windows and
 
 First use creates a password of at least 12 characters. Subsequent launches unlock
 that store. Chromium history, cookies, saved logins, bookmarks, settings and site
-storage persist between sessions. Browser caches and process lock files are not
-saved. The profile limit is 512 MiB excluding caches, with at most 100,000 files.
+storage persist between sessions. Browser caches, offline service worker files and
+process lock files are not saved. The profile limit is 512 MiB excluding those,
+with at most 100,000 files. An oversized session can be recovered after clearing
+its site data, which keeps history, bookmarks, cookies and saved logins.
+
+Beside the encrypted profile, `settings.json` (last phone's serial),
+`usage.json` (traffic totals) and `transbox.log` are stored unencrypted.
 
 The whole profile is encrypted, rather than just one Chromium database:
 
@@ -27,8 +32,9 @@ activation is best effort; Linux compositor focus restrictions may prevent it.
 
 ## Closing and recovery
 
-Transbox keeps the profile and tunnel available until all tracked browser
-processes finish. It then saves the encrypted snapshot and removes working files.
+Transbox connects to the phone before writing working files, so a failed
+connection leaves the saved copy and backup unchanged. It keeps the profile and
+tunnel available until all tracked browser processes finish. It then saves the encrypted snapshot and removes working files.
 A session that cannot be saved is retained for recovery, not silently discarded.
 
 After interruption, unlock and choose **Recover unsaved session** or explicitly

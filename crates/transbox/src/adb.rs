@@ -3,15 +3,17 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::mpsc,
+    process::{Child, Command, Output, Stdio},
+    sync::{Mutex, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone)]
 pub struct Adb {
     pub executable: PathBuf,
+    pub serial: String,
+    pub name: String,
     transport_id: u64,
 }
 
@@ -35,67 +37,274 @@ pub fn command(executable: &Path) -> Command {
     command
 }
 
-pub fn select(
-    executable: PathBuf,
-    requested: Option<&str>,
-    list_only: bool,
-) -> Result<Option<Adb>> {
-    let output = command(&executable)
-        .args(["devices", "-l"])
-        .output()
+/// ADB calls must not hang a reconnect on a half-removed USB device.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+const RESTART_INTERVAL: Duration = Duration::from_secs(30);
+const SERVER: &str = "127.0.0.1:5037";
+
+fn output(mut command: Command) -> Result<Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            let _ = sender.send(bytes);
+        });
+        receiver
+    }
+    let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let deadline = Instant::now() + COMMAND_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "ADB did not respond in {} seconds",
+                COMMAND_TIMEOUT.as_secs()
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    // The ADB server may inherit these pipes; do not wait for it to close them.
+    let wait = Duration::from_secs(2);
+    Ok(Output {
+        status,
+        stdout: stdout.recv_timeout(wait).unwrap_or_default(),
+        stderr: stderr.recv_timeout(wait).unwrap_or_default(),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    pub serial: String,
+    /// ADB's state word: "device" is ready, others need attention.
+    pub state: String,
+    pub model: Option<String>,
+    pub usb: bool,
+    transport_id: Option<u64>,
+}
+
+impl Device {
+    pub fn ready(&self) -> bool {
+        self.state == "device"
+    }
+
+    #[cfg(test)]
+    pub fn for_test(serial: &str, state: &str) -> Self {
+        Self {
+            serial: serial.into(),
+            state: state.into(),
+            model: None,
+            usb: true,
+            transport_id: None,
+        }
+    }
+
+    pub fn name(&self) -> String {
+        match &self.model {
+            Some(model) => format!("{model} ({})", self.serial),
+            None => self.serial.clone(),
+        }
+    }
+
+    pub fn hint(&self) -> &'static str {
+        match self.state.as_str() {
+            "device" => "ready",
+            "unauthorized" => "accept the USB debugging prompt on the phone",
+            "authorizing" => "waiting for authorization",
+            "offline" => "offline: reconnect the cable",
+            "no" => "no USB permission on this computer",
+            _ => "not ready",
+        }
+    }
+}
+
+pub fn listing(executable: &Path) -> Result<String> {
+    let mut command = command(executable);
+    command.args(["devices", "-l"]);
+    let output = output(command)
         .context("starting ADB; ensure the bundled ADB files and USB driver are present")?;
     if !output.status.success() {
         bail!("ADB failed: {}", String::from_utf8_lossy(&output.stderr));
     }
-    let listing = String::from_utf8_lossy(&output.stdout);
-    if list_only {
-        print!("{listing}");
-        return Ok(None);
-    }
-    let mut devices = Vec::new();
-    for line in listing.lines().skip(1) {
-        let mut fields = line.split_whitespace();
-        if let (Some(serial), Some(state)) = (fields.next(), fields.next())
-            && requested.is_none_or(|wanted| wanted == serial)
-        {
-            devices.push((serial, state, line));
-        }
-    }
-    if devices.is_empty() {
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn parse_listing(listing: &str) -> Vec<Device> {
+    listing
+        .lines()
+        .skip_while(|line| !line.starts_with("List of devices"))
+        .skip(1)
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (serial, state) = (fields.next()?, fields.next()?);
+            let field = |prefix: &str| {
+                line.split_whitespace()
+                    .find_map(|field| field.strip_prefix(prefix))
+            };
+            Some(Device {
+                serial: serial.to_owned(),
+                state: state.to_owned(),
+                model: field("model:").map(|model| model.replace('_', " ")),
+                usb: field("usb:").is_some(),
+                transport_id: field("transport_id:").and_then(|id| id.parse().ok()),
+            })
+        })
+        .collect()
+}
+
+/// Replace a running ADB server that is too old to report transport types.
+/// Another program may start its own again, so this is rate limited.
+fn restart_server(executable: &Path) -> Result<()> {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|time| time.elapsed() < RESTART_INTERVAL) {
         bail!(
-            "No matching Android device. Connect USB, enable USB debugging, and accept the prompt on the phone.\n{listing}"
+            "An older ADB server from another program is running and cannot verify USB devices. Close that program, then try again."
         );
     }
-    if devices.len() != 1 {
-        bail!("Multiple devices found. Select one with --device SERIAL.\n{listing}");
+    *last = Some(Instant::now());
+    log!("The running ADB server is too old to verify USB; restarting it with this ADB.");
+    cycle_server(executable)
+}
+
+/// ADB on Windows can lose a reset USB device until its server starts afresh.
+/// Does nothing while the server lists any device, so none is interrupted.
+pub fn restart_if_no_devices(executable: &Path) -> Result<()> {
+    if parse_listing(&listing(executable)?).is_empty() {
+        log!("ADB lists no devices; restarting its server once.");
+        cycle_server(executable)?;
     }
-    let (_, state, line) = devices[0];
-    if state != "device" {
-        bail!("Device is {state}. Unlock the phone and accept USB debugging.\n{line}");
-    }
-    let adb = Adb {
-        executable,
-        transport_id: line
-            .split_whitespace()
-            .find_map(|field| field.strip_prefix("transport_id:"))
-            .context("ADB did not report a transport ID; update Platform Tools")?
-            .parse()?,
-    };
-    // Refuse wireless ADB and emulators: this application promises a USB path.
-    if !line
-        .split_whitespace()
-        .any(|field| field.starts_with("usb:"))
-    {
-        // Windows' native USB backend does not supply a bus path. Query the
-        // actual transport type rather than guessing from the device serial.
-        if !usb_transport_snapshot(adb.transport_id)? {
+    Ok(())
+}
+
+fn cycle_server(executable: &Path) -> Result<()> {
+    for action in ["kill-server", "start-server"] {
+        let mut command = command(executable);
+        command.arg(action);
+        let output = output(command).with_context(|| format!("running adb {action}"))?;
+        if !output.status.success() {
             bail!(
-                "The selected device is not connected through USB. Wireless ADB is not supported."
+                "adb {action} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
             );
         }
     }
-    eprintln!("USB device: {line}");
-    Ok(Some(adb))
+    Ok(())
+}
+
+/// A new server needs a moment to find phones and finish their handshakes.
+fn settled_devices(executable: &Path) -> Result<Vec<Device>> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let devices = parse_listing(&listing(executable)?);
+        let settling = devices.is_empty()
+            || devices
+                .iter()
+                .any(|device| matches!(device.state.as_str(), "authorizing" | "offline"));
+        if !settling || Instant::now() >= deadline {
+            return Ok(devices);
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// USB-connected devices only: wireless ADB and emulators are never offered.
+pub fn usb_devices(executable: &Path) -> Result<Vec<Device>> {
+    let mut devices = parse_listing(&listing(executable)?);
+    if devices.iter().any(|device| !device.usb) {
+        // Windows' native USB backend does not supply a bus path. Query the
+        // actual transport type rather than guessing from the device serial.
+        let snapshot = match transport_snapshot(SERVER)? {
+            Some(snapshot) => snapshot,
+            None => {
+                restart_server(executable)?;
+                // A new server assigns new transport IDs.
+                devices = settled_devices(executable)?;
+                transport_snapshot(SERVER)?.context(
+                    "ADB cannot verify USB transport type; use the bundled Platform Tools",
+                )?
+            }
+        };
+        for device in devices.iter_mut().filter(|device| !device.usb) {
+            device.usb = device
+                .transport_id
+                .is_some_and(|id| snapshot_has_usb_transport(&snapshot, id));
+        }
+    }
+    devices.retain(|device| device.usb);
+    Ok(devices)
+}
+
+fn choose(mut devices: Vec<Device>, requested: Option<&str>) -> Result<Device> {
+    devices.retain(|device| requested.is_none_or(|wanted| wanted == device.serial));
+    // An unready second phone must not get in the way of the only usable one.
+    if devices.iter().any(Device::ready) {
+        devices.retain(Device::ready);
+    }
+    let Some(device) = devices.first() else {
+        bail!(
+            "No matching Android device on USB. Connect it, enable USB debugging, and accept the prompt on the phone."
+        );
+    };
+    if devices.len() != 1 {
+        let names: Vec<_> = devices.iter().map(Device::name).collect();
+        bail!(
+            "Multiple USB devices found: {}. Choose one, or pass --device SERIAL.",
+            names.join(", ")
+        );
+    }
+    if !device.ready() {
+        bail!("{}: {}", device.name(), device.hint());
+    }
+    Ok(device.clone())
+}
+
+pub fn select(executable: PathBuf, requested: Option<&str>) -> Result<Adb> {
+    let device = choose(usb_devices(&executable)?, requested)?;
+    Ok(Adb {
+        executable,
+        transport_id: device
+            .transport_id
+            .context("ADB did not report a transport ID; update Platform Tools")?,
+        name: device.name(),
+        serial: device.serial,
+    })
+}
+
+/// Describe the phone's default network from `dumpsys connectivity`.
+fn parse_network(dump: &str) -> Option<String> {
+    let id = dump
+        .lines()
+        .find_map(|line| line.strip_prefix("Active default network: "))?
+        .trim();
+    let marker = format!("NetworkAgentInfo{{network{{{id}}}");
+    let line = dump.lines().find(|line| line.contains(&marker))?;
+    let info = line.split_once("ni{")?.1;
+    let kind = info.split([' ', '[', '}']).next()?;
+    Some(match kind {
+        "WIFI" => "Wi-Fi".to_owned(),
+        "MOBILE" => match info
+            .split_once('[')
+            .and_then(|(_, rest)| rest.split_once(']'))
+        {
+            Some((technology, _)) => format!("Mobile data ({technology})"),
+            None => "Mobile data".to_owned(),
+        },
+        "VPN" => "VPN".to_owned(),
+        "Ethernet" | "ETHERNET" => "Ethernet".to_owned(),
+        other => other.to_owned(),
+    })
 }
 
 impl Adb {
@@ -107,7 +316,9 @@ impl Adb {
     }
 
     pub fn run(&self, args: &[&str]) -> Result<String> {
-        let output = self.cmd().args(args).output().context("running ADB")?;
+        let mut command = self.cmd();
+        command.args(args);
+        let output = output(command).context("running ADB")?;
         if !output.status.success() {
             bail!(
                 "ADB {} failed: {}",
@@ -117,29 +328,33 @@ impl Adb {
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     }
+
+    pub fn network(&self) -> Option<String> {
+        parse_network(&self.run(&["shell", "dumpsys", "connectivity"]).ok()?)
+    }
 }
 
-fn usb_transport_snapshot(transport_id: u64) -> Result<bool> {
-    let mut stream =
-        TcpStream::connect_timeout(&"127.0.0.1:5037".parse()?, Duration::from_secs(3))?;
+/// `None` means the server does not know the request: it predates it.
+fn transport_snapshot(server: &str) -> Result<Option<String>> {
+    let mut stream = TcpStream::connect_timeout(&server.parse()?, Duration::from_secs(3))?;
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     let service = "host:track-devices-proto-text";
     stream.write_all(format!("{:04x}{service}", service.len()).as_bytes())?;
     let mut status = [0; 4];
     stream.read_exact(&mut status)?;
+    if &status == b"FAIL" {
+        return Ok(None);
+    }
     if &status != b"OKAY" {
-        bail!("ADB cannot verify USB transport type; use the bundled Platform Tools");
+        bail!("Unexpected reply from the ADB server");
     }
     let mut length = [0; 4];
     stream.read_exact(&mut length)?;
     let length = usize::from_str_radix(std::str::from_utf8(&length)?, 16)?;
     let mut snapshot = vec![0; length];
     stream.read_exact(&mut snapshot)?;
-    Ok(snapshot_has_usb_transport(
-        std::str::from_utf8(&snapshot)?,
-        transport_id,
-    ))
+    Ok(Some(String::from_utf8(snapshot)?))
 }
 
 fn snapshot_has_usb_transport(snapshot: &str, transport_id: u64) -> bool {
@@ -185,7 +400,7 @@ impl PhoneSession {
             forward: None,
             child: None,
         };
-        eprintln!("Starting Rust relay on Android ({abi})…");
+        log!("Starting Rust relay on Android ({abi})");
         session.adb.run(&[
             "push",
             relay.to_str().context("relay path must be UTF-8")?,
@@ -199,9 +414,19 @@ impl PhoneSession {
             .cmd()
             .args(["shell", "-T", &session.remote_path, token])
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .context("launching Android relay")?;
+        if let Some(stderr) = child.stderr.take() {
+            thread::spawn(move || {
+                for line in BufReader::new(stderr)
+                    .lines()
+                    .map_while(std::result::Result::ok)
+                {
+                    log!("Relay: {line}");
+                }
+            });
+        }
         let stdout = child.stdout.take().context("relay stdout unavailable")?;
         session.child = Some(child);
         let (sender, receiver) = mpsc::channel();
@@ -251,6 +476,58 @@ impl Drop for PhoneSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emulators_wireless_and_unready_devices_do_not_block_the_only_usable_phone() {
+        let listing = "* daemon started successfully\nList of devices attached\n\
+            PHONE device usb:1-9 product:p model:moto_g86 device:d transport_id:1\n\
+            OTHER unauthorized usb:1-2 transport_id:2\n\
+            emulator-5554 device product:sdk model:sdk transport_id:3\n";
+        let mut devices = parse_listing(listing);
+        assert_eq!(devices.len(), 3);
+        devices.retain(|device| device.usb);
+        let chosen = choose(devices.clone(), None).unwrap();
+        assert_eq!(chosen.serial, "PHONE");
+        assert_eq!(chosen.name(), "moto g86 (PHONE)");
+        let error = choose(devices.clone(), Some("OTHER")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("accept the USB debugging prompt")
+        );
+        assert!(choose(devices, Some("emulator-5554")).is_err());
+    }
+
+    #[test]
+    fn detects_a_server_too_old_to_report_transports() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            for reply in ["FAIL0014unknown host service", "OKAY0003abc"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 33];
+                stream.read_exact(&mut request).unwrap();
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        assert_eq!(transport_snapshot(&address).unwrap(), None);
+        assert_eq!(
+            transport_snapshot(&address).unwrap().as_deref(),
+            Some("abc")
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn reads_the_default_network() {
+        let dump = "Active default network: 117\n\
+          NetworkAgentInfo{network{102}  handle{1}  ni{MOBILE[LTE] CONNECTED extra: ims} x}\n\
+          NetworkAgentInfo{network{117}  handle{2}  ni{WIFI CONNECTED extra: } x}\n";
+        assert_eq!(parse_network(dump).as_deref(), Some("Wi-Fi"));
+        let mobile = dump.replace("network: 117", "network: 102");
+        assert_eq!(parse_network(&mobile).as_deref(), Some("Mobile data (LTE)"));
+        assert_eq!(parse_network("Active default network: none"), None);
+    }
 
     #[test]
     fn recognizes_usb_without_a_bus_path_but_never_socket_transport() {

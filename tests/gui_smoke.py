@@ -23,6 +23,11 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 PASSWORD = "transbox-test-" + secrets.token_hex(12)
+# Window coordinates of the controls the test clicks.
+PASSWORD_FIELD = (120, 202)
+RESET_LINK = (220, 434)
+RESET_FIELD = (120, 229)
+RESET_BUTTON = (220, 284)
 
 
 def wait_for(fn, message, timeout=40):
@@ -50,6 +55,11 @@ def click(window, x, y):
 
 def type_text(text):
     xdo("type", "--clearmodifiers", "--delay", 3, text)
+
+
+def forwards(adb):
+    output = subprocess.check_output([adb, "forward", "--list"], text=True)
+    return {tuple(line.split()) for line in output.splitlines() if line.strip()}
 
 
 def exact(stream, size):
@@ -173,8 +183,8 @@ def main():
         process = None
         cdp = None
 
-        def start():
-            return subprocess.Popen(cmd, env=env, stdout=log, stderr=log, cwd=ROOT)
+        def start(*extra):
+            return subprocess.Popen([*cmd, *extra], env=env, stdout=log, stderr=log, cwd=ROOT)
 
         def screenshot(name):
             if args.screenshots:
@@ -183,7 +193,7 @@ def main():
 
         def unlock(password):
             window = wait_for(lambda: windows("^Transbox$"), "Unlock window did not appear")[0]
-            click(window, 120, 220)
+            click(window, *PASSWORD_FIELD)
             xdo("key", "ctrl+a")
             type_text(password)
             xdo("key", "Return")
@@ -191,8 +201,10 @@ def main():
         try:
             process = start()
             window = wait_for(lambda: windows("^Transbox$"), "Setup window did not appear")[0]
+            time.sleep(3)  # Let the phone list load before the screenshot.
             screenshot("setup")
-            click(window, 120, 220)
+            before = forwards(args.adb)
+            click(window, *PASSWORD_FIELD)
             type_text(PASSWORD)
             xdo("key", "Tab")
             type_text(PASSWORD)
@@ -234,6 +246,19 @@ def main():
             })""")
             assert echo, "Public WebSocket echo failed"
             print("PASS: browser WSS echo through the phone", flush=True)
+            # Breaking only this session's forwarding rule stands in for a pulled cable.
+            owned = forwards(args.adb) - before
+            assert len(owned) == 1, owned
+            serial, local, _ = owned.pop()
+            subprocess.run([args.adb, "-s", serial, "forward", "--remove", local], check=True)
+            wait_for(lambda: "Phone tunnel lost" in (storage / "transbox.log").read_text(), "Tunnel loss was not noticed")
+            wait_for(lambda: "Phone tunnel restored" in (storage / "transbox.log").read_text(), "Tunnel was not restored")
+            assert process.poll() is None, "Tunnel loss closed the session"
+            third = cdp.call("Target.createTarget", {"url": "https://example.com/?transbox-window=third", "newWindow": True})["targetId"]
+            third_session = attach(cdp, third)
+            wait_for(lambda: title_loaded(cdp, third_session), "Page did not load after reconnecting")
+            print("PASS: tunnel loss keeps the browser open and reconnects", flush=True)
+            cdp.call("Target.closeTarget", {"targetId": third})
             cdp.call("Target.closeTarget", {"targetId": second})
             cdp.close(); cdp = None
             assert process.wait(timeout=30) == 0
@@ -258,6 +283,9 @@ def main():
             assert process.poll() is None and not (storage / "working").exists()
             assert (storage / "profile.vault").read_bytes() == sealed
             screenshot("locked")
+            process.send_signal(signal.SIGINT)
+            assert process.wait(timeout=10) == 0
+            process = start("--show-status")
             unlock(PASSWORD)
             cdp = connect_browser(storage)
             wait_for(lambda: browser_pages(cdp), "Saved profile did not reopen")
@@ -272,20 +300,45 @@ def main():
                 except sqlite3.OperationalError:
                     return False
             wait_for(persisted, "History from second window was not persisted")
+            status = wait_for(lambda: windows("^Transbox$"), "Status window missing with --show-status")[0]
+            xdo("windowraise", status)
+            time.sleep(3)
+            screenshot("status")
             print("PASS: wrong password leaves vault intact; correct password restores browser history", flush=True)
             for page in browser_pages(cdp):
                 cdp.call("Target.closeTarget", {"targetId": page["targetId"]})
             cdp.close(); cdp = None
+            wait_for(lambda: not (storage / "working").exists(), "Session was not saved")
+            time.sleep(0.4)
+            screenshot("saved")
             assert process.wait(timeout=30) == 0
+            usage = json.loads((storage / "usage.json").read_text())
+            assert usage["all_time"]["down"] > 1000 and usage["all_time"]["up"] > 100, usage
+            print("PASS: traffic totals persist", flush=True)
+            vault = (storage / "profile.vault").read_bytes()
+            backup = (storage / "profile.backup").read_bytes()
+            process = start("--device", "no-such-device")
+            unlock(PASSWORD)
+            wait_for(lambda: "No matching Android device" in (storage / "transbox.log").read_text(), "Missing phone not reported")
+            time.sleep(1)
+            screenshot("no-phone")
+            assert process.poll() is None and not (storage / "working").exists()
+            assert (storage / "profile.vault").read_bytes() == vault
+            assert (storage / "profile.backup").read_bytes() == backup
+            print("PASS: launch without a phone leaves vault and backup unchanged", flush=True)
+            process.send_signal(signal.SIGINT)
+            assert process.wait(timeout=10) == 0
             process = start()
             window = wait_for(lambda: windows("^Transbox$"), "Reset window missing")[0]
-            # Locked form: password field, backup checkbox, primary button, reset link.
-            click(window, 104, 350)
-            time.sleep(0.3)
+            time.sleep(3)
+            screenshot("unlock")
+            click(window, *RESET_LINK)
+            time.sleep(0.5)
             screenshot("reset")
-            click(window, 100, 245)
+            click(window, *RESET_FIELD)
             type_text("RESET")
-            click(window, 125, 280)
+            time.sleep(0.3)
+            click(window, *RESET_BUTTON)
             wait_for(lambda: not (storage / "profile.vault").exists(), "Reset did not delete vault")
             assert not (storage / "profile.backup").exists() and not (storage / "working").exists()
             print("PASS: explicit reset deletes vault, backup and working data", flush=True)
@@ -307,9 +360,9 @@ def main():
                     process.kill(); process.wait()
             log.close()
             if args.screenshots:
-                for name in ["netlog.json", "launcher.log"]:
+                for name in ["netlog.json", "launcher.log", "storage/transbox.log"]:
                     if (root / name).exists():
-                        shutil.copy2(root / name, args.screenshots / name)
+                        shutil.copy2(root / name, args.screenshots / Path(name).name)
 
 
 if __name__ == "__main__":

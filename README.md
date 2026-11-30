@@ -4,7 +4,7 @@ A Rust launcher that runs Chromium through an Android phone's Internet connectio
 over USB ADB. The Windows executable bundles Chromium, ADB, and native Android
 relays. Other applications keep their normal connection.
 
-Experimental (`0.2.0-alpha.2`). Browser routing uses proxy settings, without
+Experimental (`0.3.0-alpha.1`). Browser routing uses proxy settings, without
 OS-enforced leak protection.
 
 ## Use
@@ -14,13 +14,18 @@ authorization prompt. A working ADB USB driver is required on Windows, as with
 scrcpy. No root or APK installation is needed.
 
 Launch the executable. On first use, create a local storage password; later,
-enter it to unlock your saved history, logins and settings. The launcher window
-hides while Chromium is open. All windows share one profile and phone tunnel.
-Closing the last window saves and encrypts the profile before Transbox exits.
+enter it to unlock your saved history, logins and settings, and pick the phone if
+more than one is connected. The launcher window hides while Chromium is open. All
+windows share one profile and phone tunnel. Closing the last window shows save
+progress, then Transbox encrypts the profile and exits.
+
+On Windows, the notification-area icon opens the status view (connection, phone
+network, traffic totals), shows the browser, or quits and saves. If the phone
+disconnects, browsing is blocked until Transbox reconnects to the same phone.
 
 ```powershell
-.\transbox-v0.2.0-alpha.2-windows-x64.exe
-.\transbox-v0.2.0-alpha.2-windows-x64.exe --device SERIAL --url https://example.org
+.\transbox-v0.3.0-alpha.1-windows-x64.exe
+.\transbox-v0.3.0-alpha.1-windows-x64.exe --device SERIAL --url https://example.org
 ```
 
 Storage is under `%LOCALAPPDATA%\Transbox\storage`; `--data-dir PATH` overrides it.

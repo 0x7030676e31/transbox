@@ -1,6 +1,10 @@
 //! Tiny authenticated envelope around SOCKS5. DNS resolution happens in the relay.
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::thread;
 use std::time::Duration;
 
@@ -25,8 +29,17 @@ pub fn decode_token(value: &str) -> io::Result<[u8; 32]> {
 }
 
 pub fn authenticate(stream: &mut TcpStream, token: &[u8; 32], operation: u8) -> io::Result<()> {
-    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    authenticate_within(stream, token, operation, HANDSHAKE_TIMEOUT)
+}
+
+pub fn authenticate_within(
+    stream: &mut TcpStream,
+    token: &[u8; 32],
+    operation: u8,
+    timeout: Duration,
+) -> io::Result<()> {
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
     stream.write_all(MAGIC)?;
     stream.write_all(token)?;
     stream.write_all(&[operation])?;
@@ -61,8 +74,42 @@ pub fn accept_auth(stream: &mut TcpStream, token: &[u8; 32]) -> io::Result<u8> {
     Ok(header[36])
 }
 
+/// Live byte totals, updated while streams are still open.
+#[derive(Default)]
+pub struct Traffic {
+    pub up: AtomicU64,
+    pub down: AtomicU64,
+}
+
+fn copy(from: &mut TcpStream, to: &mut TcpStream, counter: Option<&AtomicU64>) -> io::Result<u64> {
+    let mut buffer = vec![0; 32 * 1024];
+    let mut total = 0;
+    loop {
+        let length = match from.read(&mut buffer) {
+            Ok(0) => return Ok(total),
+            Ok(length) => length,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        to.write_all(&buffer[..length])?;
+        total += length as u64;
+        if let Some(counter) = counter {
+            counter.fetch_add(length as u64, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Preserve TCP half-closes (needed by HTTP and upload protocols).
-pub fn bridge(mut left: TcpStream, mut right: TcpStream) -> io::Result<(u64, u64)> {
+pub fn bridge(left: TcpStream, right: TcpStream) -> io::Result<(u64, u64)> {
+    bridge_counted(left, right, None)
+}
+
+/// `left` is the client: bytes read from it count as upload.
+pub fn bridge_counted(
+    mut left: TcpStream,
+    mut right: TcpStream,
+    traffic: Option<Arc<Traffic>>,
+) -> io::Result<(u64, u64)> {
     for stream in [&left, &right] {
         // Windows accept() inherits its listener's nonblocking mode. The broker
         // polls a nonblocking listener but forwards each stream with blocking IO.
@@ -72,8 +119,13 @@ pub fn bridge(mut left: TcpStream, mut right: TcpStream) -> io::Result<(u64, u64
     }
     let mut left_copy = left.try_clone()?;
     let mut right_copy = right.try_clone()?;
+    let upload_traffic = traffic.clone();
     let upload = thread::spawn(move || {
-        let result = io::copy(&mut left_copy, &mut right_copy);
+        let result = copy(
+            &mut left_copy,
+            &mut right_copy,
+            upload_traffic.as_deref().map(|traffic| &traffic.up),
+        );
         let _ = right_copy.shutdown(Shutdown::Write);
         if result.is_err() {
             let _ = left_copy.shutdown(Shutdown::Both);
@@ -81,7 +133,11 @@ pub fn bridge(mut left: TcpStream, mut right: TcpStream) -> io::Result<(u64, u64
         }
         result
     });
-    let download = io::copy(&mut right, &mut left);
+    let download = copy(
+        &mut right,
+        &mut left,
+        traffic.as_deref().map(|traffic| &traffic.down),
+    );
     let _ = left.shutdown(Shutdown::Write);
     if download.is_err() {
         let _ = left.shutdown(Shutdown::Both);
@@ -120,6 +176,44 @@ pub fn is_public(ip: IpAddr) -> bool {
                 && !(s[0] == 0x2001 && (s[1] == 0 || s[1] == 0xdb8))
                 && s[0] != 0x2002
         }
+    }
+}
+
+/// IPv6 networks the phone itself is attached to. Their addresses are globally
+/// routable, yet belong to the phone or its LAN.
+#[derive(Default)]
+pub struct LocalNetworks(Vec<(u128, u32)>);
+
+impl LocalNetworks {
+    /// Reads the interface table; unavailable tables yield an empty filter.
+    pub fn read() -> Self {
+        std::fs::read_to_string("/proc/net/if_inet6")
+            .map(|table| Self::parse(&table))
+            .unwrap_or_default()
+    }
+
+    fn parse(table: &str) -> Self {
+        let networks = table.lines().filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let address = u128::from_str_radix(fields.next()?, 16).ok()?;
+            let prefix = u32::from_str_radix(fields.nth(1)?, 16).ok()?;
+            // An implausibly short on-link prefix must not block the Internet.
+            let prefix = if (48..=128).contains(&prefix) {
+                prefix
+            } else {
+                128
+            };
+            Some((address, prefix))
+        });
+        Self(networks.collect())
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let IpAddr::V6(ip) = ip else { return false };
+        let ip = u128::from(ip);
+        self.0
+            .iter()
+            .any(|(network, prefix)| (ip ^ network) >> (128 - prefix) == 0)
     }
 }
 
@@ -185,9 +279,13 @@ pub fn serve_socks(mut client: TcpStream) -> io::Result<()> {
     let mut port = [0; 2];
     client.read_exact(&mut port)?;
     // This getaddrinfo call executes on Android, never on the desktop.
+    let local = LocalNetworks::read();
     let addresses: Vec<SocketAddr> =
         match (host.as_str(), u16::from_be_bytes(port)).to_socket_addrs() {
-            Ok(addresses) => addresses.filter(|a| is_public(a.ip())).take(8).collect(),
+            Ok(addresses) => addresses
+                .filter(|a| is_public(a.ip()) && !local.contains(a.ip()))
+                .take(8)
+                .collect(),
             Err(_) => {
                 reply(&mut client, 4)?;
                 return Ok(());
@@ -244,6 +342,18 @@ mod tests {
     }
 
     #[test]
+    fn blocks_networks_attached_to_the_phone() {
+        let table = "20010db8123456780000000000000001 02 40 00 00 wlan0\n\
+                     2a000000000000000000000000000009 03 00 00 00 odd0\n";
+        let local = LocalNetworks::parse(table);
+        assert!(local.contains("2001:db8:1234:5678::abcd".parse().unwrap()));
+        assert!(!local.contains("2001:db8:1234:5679::1".parse().unwrap()));
+        assert!(local.contains("2a00::9".parse().unwrap()));
+        assert!(!local.contains("2a00::10".parse().unwrap()));
+        assert!(!local.contains("1.1.1.1".parse().unwrap()));
+    }
+
+    #[test]
     fn rejects_bad_authentication() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -269,7 +379,10 @@ mod tests {
         let accepted = ingress.accept().unwrap().0;
         accepted.set_nonblocking(true).unwrap();
         upstream.set_nonblocking(true).unwrap();
-        let worker = thread::spawn(move || bridge(accepted, upstream).unwrap());
+        let traffic = Arc::new(Traffic::default());
+        let counted = traffic.clone();
+        let worker =
+            thread::spawn(move || bridge_counted(accepted, upstream, Some(counted)).unwrap());
         thread::sleep(Duration::from_millis(50));
         caller.write_all(b"request").unwrap();
         caller.shutdown(Shutdown::Write).unwrap();
@@ -282,5 +395,7 @@ mod tests {
         caller.read_to_end(&mut response).unwrap();
         assert_eq!(response, b"response");
         assert_eq!(worker.join().unwrap(), (7, 8));
+        assert_eq!(traffic.up.load(Ordering::Relaxed), 7);
+        assert_eq!(traffic.down.load(Ordering::Relaxed), 8);
     }
 }

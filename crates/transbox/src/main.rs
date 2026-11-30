@@ -1,11 +1,16 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+#[macro_use]
+mod log;
 mod adb;
 mod assets;
 mod browser;
 mod gui;
 mod instance;
+mod link;
 mod proxy;
 mod session;
+mod settings;
+mod usage;
 
 use anyhow::{Result, bail};
 use clap::Parser;
@@ -56,6 +61,9 @@ pub struct Args {
     /// Testing: ephemeral headless Chromium, printing the page DOM.
     #[arg(long)]
     headless: bool,
+    /// Keep the status window visible while the browser is open.
+    #[arg(long)]
+    show_status: bool,
 }
 
 fn run(args: Args) -> Result<()> {
@@ -68,7 +76,7 @@ fn run(args: Args) -> Result<()> {
         } else {
             assets::Runtime::open(args.runtime.as_deref())?.adb_path()
         };
-        adb::select(executable, args.device.as_deref(), true)?;
+        print!("{}", adb::listing(&executable)?);
         return Ok(());
     }
     let running = Arc::new(AtomicBool::new(true));
@@ -78,15 +86,18 @@ fn run(args: Args) -> Result<()> {
         let profile = tempfile::Builder::new()
             .prefix("transbox-ephemeral-")
             .tempdir()?;
-        let outcome = session::run(
+        let progress = |text: &str| log!("{text}");
+        let connected = session::connect(&args, args.device.as_deref(), None, &running, progress)?;
+        session::browse(
             &args,
+            &connected,
             profile.path(),
             running,
             Arc::new(AtomicBool::new(false)),
-            |text| eprintln!("{text}"),
+            progress,
             || {},
-        );
-        outcome.result
+        )
+        .result
     } else {
         gui::run(args, running)
     }
@@ -96,7 +107,7 @@ fn main() {
     let args = Args::parse();
     let graphical = !(args.list_devices || args.ephemeral || args.headless || args.proxy_only);
     if let Err(error) = run(args) {
-        eprintln!("Transbox: {error:#}");
+        log!("Transbox: {error:#}");
         #[cfg(windows)]
         if graphical {
             use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};

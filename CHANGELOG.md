@@ -5,6 +5,35 @@ are experimental and may change behavior or interfaces between minor versions.
 
 ## [Unreleased]
 
+## [0.3.0-alpha.1] - 2026-11-30
+
+### Added
+
+- Automatic reconnect after USB or relay loss; the browser stays open and blocked meanwhile.
+- Phone picker on the unlock screen, remembering the last phone.
+- Application icon for the window, taskbar and notification area.
+- Status view with connection, phone network, and session, monthly and all-time traffic.
+- Save progress view, a diagnostic log, and a Windows notification-area icon.
+- Recovery option that clears site data from a profile over the size limit.
+
+### Changed
+
+- Redesigned launcher layout with consistent spacing and control sizes; the
+  fixed-size window can no longer be maximized.
+- Offline site files (`Service Worker`) are no longer saved in the profile.
+
+### Fixed
+
+- A launch without a phone no longer rewrites the vault or replaces the backup.
+- A single missed heartbeat no longer closes the browser.
+- Emulators, wireless ADB and unready devices no longer block the only usable phone.
+- The relay rejects IPv6 addresses in networks the phone itself is attached to.
+- On Windows, pages no longer stay blank: the unpacked browser gets the file
+  permissions its sandbox requires.
+- Reconnecting restarts ADB once if it has lost track of every device.
+- On Windows, an old ADB server left by other software is restarted instead of
+  preventing every connection.
+
 ## [0.2.0-alpha.2] - 2026-11-26
 
 ### Added

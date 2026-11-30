@@ -7,6 +7,50 @@ use std::{
 
 include!(concat!(env!("OUT_DIR"), "/bundle.rs"));
 
+/// Chromium's sandboxed processes run as Windows app containers, which must be
+/// able to read and execute the browser's files. An installer would grant this;
+/// without it the network process crashes and pages stay blank. The owner of the
+/// files can grant it without administrator rights.
+#[cfg(windows)]
+fn allow_browser_sandbox(root: &Path) {
+    use std::{os::windows::process::CommandExt, process::Command};
+    let marker = root.join(".sandbox-access");
+    if marker.is_file() {
+        return;
+    }
+    let Some(system) = std::env::var_os("SystemRoot") else {
+        log!("Cannot prepare the browser sandbox: SystemRoot is not set");
+        return;
+    };
+    let result = Command::new(PathBuf::from(system).join("System32/icacls.exe"))
+        .arg(root.join("browser"))
+        // All application packages, and all restricted application packages.
+        .args([
+            "/grant",
+            "*S-1-15-2-1:(OI)(CI)(RX)",
+            "*S-1-15-2-2:(OI)(CI)(RX)",
+            "/Q",
+        ])
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .output();
+    // File systems without permissions fail here and need no grant, so carry on.
+    match result {
+        Ok(output) if output.status.success() => {
+            if let Err(error) = std::fs::write(marker, b"granted") {
+                log!("Could not record browser sandbox access: {error}");
+            }
+        }
+        Ok(output) => log!(
+            "Could not grant browser sandbox access: icacls {}",
+            output.status
+        ),
+        Err(error) => log!("Could not grant browser sandbox access: {error}"),
+    }
+}
+
+#[cfg(not(windows))]
+fn allow_browser_sandbox(_root: &Path) {}
+
 pub struct Runtime {
     pub root: PathBuf,
 }
@@ -25,6 +69,9 @@ impl Runtime {
                 "This development build has no embedded runtime. Pass --runtime PATH or build with scripts/build.py."
             );
         }
+        // The device list and a session may both ask during a first launch.
+        static UNPACKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _unpacking = UNPACKING.lock().unwrap_or_else(|e| e.into_inner());
         // ADB's shared server may outlive this session and keep adb.exe open on Windows.
         // A content-addressed cache avoids orphaned temp directories on every launch.
         let base = std::env::var_os("TRANSBOX_CACHE_DIR")
@@ -46,9 +93,10 @@ impl Runtime {
             .collect();
         let root = base.join(&digest[..24]);
         if root.join(".complete").is_file() {
+            allow_browser_sandbox(&root);
             return Ok(Self { root });
         }
-        eprintln!("Unpacking bundled browser and ADB (first launch only)…");
+        log!("Unpacking bundled browser and ADB (first launch only)");
         let directory = tempfile::Builder::new()
             .prefix("unpacking-")
             .tempdir_in(&base)?;
@@ -64,6 +112,7 @@ impl Runtime {
                 return Err(error).context("publishing extracted runtime");
             }
         }
+        allow_browser_sandbox(&root);
         Ok(Self { root })
     }
 

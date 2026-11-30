@@ -1,8 +1,9 @@
-use crate::{Args, adb, assets, browser, proxy};
-use anyhow::{Context, Result, ensure};
+//! One session: connect the phone first, then run the browser behind it.
+use crate::{Args, assets, browser, link, usage};
+use anyhow::{Result, bail, ensure};
 use std::{
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -11,14 +12,47 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub struct Connected {
+    // The tunnel is dropped before the runtime it was started from.
+    pub link: link::Link,
+    runtime: assets::Runtime,
+}
+
 pub struct Outcome {
     pub result: Result<()>,
+    /// No browser process can still be writing the profile.
     pub safe_to_save: bool,
+    /// The browser ran, so the profile may hold new data.
+    pub started: bool,
+}
+
+/// Everything that can fail without touching the stored profile.
+pub fn connect(
+    args: &Args,
+    device: Option<&str>,
+    storage: Option<&Path>,
+    running: &AtomicBool,
+    progress: impl Fn(&str),
+) -> Result<Connected> {
+    progress("Preparing bundled browser…");
+    let runtime = assets::Runtime::open(args.runtime.as_deref())?;
+    ensure!(running.load(Ordering::Relaxed), "Session cancelled");
+    progress("Connecting to your phone…");
+    let executable: PathBuf = args.adb.clone().unwrap_or_else(|| runtime.adb_path());
+    let link = link::Link::connect(
+        executable,
+        device,
+        runtime.root.clone(),
+        storage.map(|directory| directory.join(usage::FILE)),
+    )?;
+    ensure!(running.load(Ordering::Relaxed), "Session cancelled");
+    Ok(Connected { link, runtime })
 }
 
 /// All windows/renderer descendants belong to one browser, proxy, and profile.
-pub fn run(
+pub fn browse(
     args: &Args,
+    connected: &Connected,
     profile: &Path,
     running: Arc<AtomicBool>,
     focus: Arc<AtomicBool>,
@@ -27,27 +61,8 @@ pub fn run(
 ) -> Outcome {
     let mut browser = None;
     let result = (|| -> Result<()> {
-        progress("Preparing bundled browser…");
-        let runtime = assets::Runtime::open(args.runtime.as_deref())?;
-        progress("Connecting to your phone…");
-        let executable = args.adb.clone().unwrap_or_else(|| runtime.adb_path());
-        let adb = adb::select(executable, args.device.as_deref(), false)?
-            .context("No device selected")?;
-        let mut token = [0; 32];
-        getrandom::fill(&mut token)
-            .map_err(|e| anyhow::anyhow!("Generating session token: {e}"))?;
-        let token_hex: String = token.iter().map(|b| format!("{b:02x}")).collect();
-        let phone = adb::PhoneSession::start(adb, &runtime.root, &token_hex)?;
-        let proxy_running = Arc::new(AtomicBool::new(true));
-        struct StopProxy(Arc<AtomicBool>);
-        impl Drop for StopProxy {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Relaxed);
-            }
-        }
-        let _stop_proxy = StopProxy(proxy_running.clone());
-        let port = proxy::start(phone.port, token, proxy_running.clone())?;
         ensure!(running.load(Ordering::Relaxed), "Session cancelled");
+        let port = connected.link.port;
         println!("TRANSBOX_PROXY socks5h://127.0.0.1:{port}");
         std::io::stdout().flush()?;
         if !args.proxy_only {
@@ -56,7 +71,7 @@ pub fn run(
                 &args
                     .browser
                     .clone()
-                    .unwrap_or_else(|| runtime.browser_path()),
+                    .unwrap_or_else(|| connected.runtime.browser_path()),
                 profile,
                 port,
                 &args.url,
@@ -65,51 +80,47 @@ pub fn run(
         }
         started();
         let start = Instant::now();
-        let mut last_health = Instant::now();
-        let monitored = (|| -> Result<()> {
-            while running.load(Ordering::Relaxed) && proxy_running.load(Ordering::Relaxed) {
-                if args
-                    .duration
-                    .is_some_and(|seconds| start.elapsed() >= Duration::from_secs(seconds))
-                {
+        while running.load(Ordering::Relaxed) {
+            if args
+                .duration
+                .is_some_and(|seconds| start.elapsed() >= Duration::from_secs(seconds))
+            {
+                break;
+            }
+            if let Some(browser) = &mut browser {
+                if focus.swap(false, Ordering::Relaxed) {
+                    browser.focus();
+                }
+                if browser.is_finished()? {
                     break;
                 }
-                if let Some(browser) = &mut browser {
-                    if focus.swap(false, Ordering::Relaxed) {
-                        browser.focus();
-                    }
-                    if browser.is_finished()? {
-                        break;
-                    }
-                }
-                if last_health.elapsed() >= Duration::from_secs(2) {
-                    proxy::heartbeat(phone.port, &token).context("Phone tunnel disconnected. Browser session is closing; no direct fallback is used.")?;
-                    last_health = Instant::now();
-                }
-                thread::sleep(Duration::from_millis(100));
             }
-            Ok(())
-        })();
-        // Retain runtime, phone, and proxy until all browser descendants close.
-        progress("Closing browser windows…");
-        if let Some(browser) = &mut browser {
-            browser.shutdown()?;
+            if !connected.link.alive() {
+                bail!("The local proxy stopped. No direct fallback is used.");
+            }
+            thread::sleep(Duration::from_millis(100));
         }
-        monitored
+        Ok(())
     })();
-    // Error paths before/after the monitor still settle all processes before save.
-    let settled = browser
+    let launched = browser.is_some();
+    // Retain runtime, phone, and proxy until all browser descendants close.
+    if launched {
+        progress("Closing browser windows…");
+    }
+    match browser
         .as_mut()
         .map(|browser| browser.shutdown())
-        .transpose();
-    match settled {
+        .transpose()
+    {
         Ok(_) => Outcome {
             result,
             safe_to_save: true,
+            started: launched,
         },
         Err(error) => Outcome {
             result: Err(error),
             safe_to_save: false,
+            started: launched,
         },
     }
 }
