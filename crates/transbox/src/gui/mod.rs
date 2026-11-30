@@ -2,6 +2,8 @@
 mod icon;
 mod screens;
 mod theme;
+#[cfg(windows)]
+mod titlebar;
 mod tray;
 mod widgets;
 
@@ -159,6 +161,8 @@ pub fn run(args: Args, running: Arc<AtomicBool>) -> Result<()> {
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
+            #[cfg(windows)]
+            titlebar::darken(cc);
             Ok(Box::new(Window::new(
                 store,
                 args,

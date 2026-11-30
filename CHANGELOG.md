@@ -5,6 +5,12 @@ are experimental and may change behavior or interfaces between minor versions.
 
 ## [Unreleased]
 
+## [0.3.0-alpha.2] - 2026-12-01
+
+### Fixed
+
+- The Windows title bar is dark with readable text and buttons.
+
 ## [0.3.0-alpha.1] - 2026-11-30
 
 ### Added
